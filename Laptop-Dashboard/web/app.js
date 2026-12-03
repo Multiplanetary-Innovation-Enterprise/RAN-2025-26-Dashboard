@@ -7,6 +7,8 @@
     HTTP is used only for WebRTC SDP signaling. There is no WebSocket transport.
 */
 
+import { recordFrame } from "./recorder.js";
+
 const BROWSER_OFFER_PATH = "/api/webrtc/browser/offer";
 const PROTOCOL_VERSION = "0.3";
 
@@ -370,9 +372,10 @@ function handleServerMessage(m) {
 }
 
 // Telemetry frame fields (see wire_protocol.txt):
-//   mux, net, estop, faults, wheel_state, drive_mode, wifi
+//   mux, net, estop, faults, wheel_state, drive_mode, wifi, pi_power
 function handleTelemetry(m) {
   lastTlmAt = performance.now();
+  recordFrame(m);   // no-op unless the CSV recorder is running
   if (m.wifi) onWifiSample(m.wifi);
   if (m.mux) setText("#owner", m.mux);
   if (typeof m.estop === "boolean") renderEstop(m.estop);
@@ -391,10 +394,58 @@ function handleTelemetry(m) {
     $("rover-visual-panel")?.update?.(wheels, m.wheel_state.steer_source);
   }
 
+  handlePower(m);
+
   const mode = m.drive_mode?.drive_mode ?? m.drive_mode;
   if (typeof mode === "string") setText("#drive-mode-value", mode);
 
   if (m.net) handleNetStats(m.net);
+}
+
+// Power stats on the Diagnostics page, plus the "power" event for power-chart.js.
+// Drivetrain power = sum of supply V * I over the drive Krakens (computed on the Pi);
+// Pi power comes from the Pi 5 PMIC (tlm.pi_power).
+function handlePower(m) {
+  const ws = m.wheel_state;
+  const wheels = ws?.wheel_state;
+  const totalPowerW = ws?.total_power_w;
+  let motors = null;
+  let efficiency = null;
+
+  if (wheels && typeof totalPowerW === "number") {
+    motors = Object.fromEntries(MOTORS.map(w => [w, Number(wheels[w]?.power_w) || 0]));
+    // Motor efficiency 0..1 -> %, null (chart gap) while idle or regenerating
+    efficiency = Object.fromEntries(MOTORS.map(w => {
+      const e = wheels[w]?.efficiency;
+      return [w, typeof e === "number" ? e * 100 : null];
+    }));
+    setText("#drive-power", `${totalPowerW.toFixed(0)} W`);
+
+    // Battery-to-rotor efficiency of the whole drivetrain
+    const mech = ws.total_mech_power_w;
+    setText("#drive-efficiency",
+      typeof mech === "number" && totalPowerW >= 4 && mech > 0
+        ? `${Math.min(mech / totalPowerW * 100, 100).toFixed(0)} %` : "—");
+
+    // All Krakens share one bus; average the ones reporting a voltage.
+    const volts = MOTORS.map(w => Number(wheels[w]?.supply_voltage) || 0).filter(v => v > 0);
+    setText("#drive-bus-voltage",
+      volts.length ? `${(volts.reduce((a, v) => a + v, 0) / volts.length).toFixed(1)} V` : "—");
+  }
+
+  const pi = m.pi_power;
+  const piW = pi?.available ? pi.power_w : null;
+  if (pi) {
+    setText("#pi-power", typeof piW === "number" ? `${piW.toFixed(2)} W` : "unavailable");
+    setText("#pi-input-voltage",
+      pi.available && typeof pi.input_v === "number" ? `${pi.input_v.toFixed(2)} V` : "—");
+    const piPower = $("#pi-power");
+    if (piPower) piPower.title = pi.error ?? "";
+  }
+
+  if (motors || typeof piW === "number") {
+    window.dispatchEvent(new CustomEvent("power", { detail: { motors, efficiency, pi_w: piW } }));
+  }
 }
 
 function handleNetStats(net) {
